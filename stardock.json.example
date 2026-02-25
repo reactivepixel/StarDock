@@ -1,0 +1,26 @@
+{
+  "global": {
+    "root_dir": "/opt/stardock",
+    "public_network": "stardock_public",
+    "acme_email": "devops@reactivepixel.com",
+    "timezone": "UTC"
+  },
+  "sites": [
+    {
+      "id": "selectstock-staging",
+      "enabled": true,
+      "domains": [
+        "staging.selectstock.reactivepixel.com"
+      ],
+      "repo": "git@github.com:YOUR_ORG/selectstock.git",
+      "branch": "main",
+      "compose_dir": ".",
+      "compose_files": [
+        "docker-compose.yml"
+      ],
+      "app_service": "app",
+      "app_port": 3000,
+      "env_file": "/opt/stardock/env/selectstock-staging.env"
+    }
+  ]
+}

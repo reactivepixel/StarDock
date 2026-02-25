@@ -1,0 +1,469 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_CONFIG="${SCRIPT_DIR}/../stardock.json"
+CONFIG_PATH="${STARDOCK_CONFIG:-$DEFAULT_CONFIG}"
+
+ROOT_DIR="/opt/stardock"
+APPS_ROOT=""
+GENERATED_DIR=""
+PROXY_DIR=""
+DATA_DIR=""
+PUBLIC_NETWORK="stardock_public"
+ACME_EMAIL=""
+TIMEZONE="UTC"
+
+SITE_ROWS=()
+
+log() {
+  printf '[stardock] %s\n' "$*"
+}
+
+err() {
+  printf '[stardock] ERROR: %s\n' "$*" >&2
+}
+
+die() {
+  err "$*"
+  exit 1
+}
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  stardock [--config <path>] bootstrap
+  stardock [--config <path>] apply [site-id]
+  stardock [--config <path>] status
+  stardock [--config <path>] check
+
+Commands:
+  bootstrap   Install VPS dependencies, harden baseline firewall, create runtime dirs, and start the proxy.
+  apply       Deploy all sites from config (or a single site-id), regenerate Caddy routes, and reload proxy.
+  status      Show running proxy and site containers.
+  check       Validate config and print discovered site definitions.
+USAGE
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+run_root() {
+  if [[ "${EUID}" -eq 0 ]]; then
+    "$@"
+    return
+  fi
+
+  command -v sudo >/dev/null 2>&1 || die "This action requires root privileges, but sudo is unavailable."
+  sudo "$@"
+}
+
+load_config() {
+  [[ -f "$CONFIG_PATH" ]] || die "Config file not found: $CONFIG_PATH"
+  need_cmd jq
+
+  jq empty "$CONFIG_PATH" >/dev/null 2>&1 || die "Config is not valid JSON: $CONFIG_PATH"
+
+  validate_config
+
+  ROOT_DIR="$(jq -r '.global.root_dir // "/opt/stardock"' "$CONFIG_PATH")"
+  PUBLIC_NETWORK="$(jq -r '.global.public_network // "stardock_public"' "$CONFIG_PATH")"
+  ACME_EMAIL="$(jq -r '.global.acme_email // ""' "$CONFIG_PATH")"
+  TIMEZONE="$(jq -r '.global.timezone // "UTC"' "$CONFIG_PATH")"
+
+  APPS_ROOT="${ROOT_DIR}/apps"
+  GENERATED_DIR="${ROOT_DIR}/generated"
+  PROXY_DIR="${ROOT_DIR}/proxy"
+  DATA_DIR="${ROOT_DIR}/data"
+}
+
+validate_config() {
+  jq -e '
+    (.sites | type == "array") and
+    (([.sites[].id] | length) == ([.sites[].id] | unique | length)) and
+    all(
+      .sites[];
+      (.id | type == "string" and test("^[a-z0-9-]+$") and length > 0) and
+      (.repo | type == "string" and length > 0) and
+      (.app_service | type == "string" and length > 0) and
+      ((.app_port | type == "number") or (.app_port | type == "string" and test("^[0-9]+$"))) and
+      (.domains | type == "array" and length > 0 and all(.[]; type == "string" and length > 0))
+    )
+  ' "$CONFIG_PATH" >/dev/null 2>&1 || {
+    die "Config validation failed. Check required fields for each site: id, repo, app_service, app_port, domains[]."
+  }
+}
+
+load_sites() {
+  local site_filter="${1:-}"
+  SITE_ROWS=()
+
+  if [[ -n "$site_filter" ]]; then
+    while IFS= read -r line; do
+      SITE_ROWS+=("$line")
+    done < <(jq -rc --arg id "$site_filter" '.sites[] | select(.id == $id)' "$CONFIG_PATH")
+    [[ ${#SITE_ROWS[@]} -gt 0 ]] || die "No site matched id: $site_filter"
+  else
+    while IFS= read -r line; do
+      SITE_ROWS+=("$line")
+    done < <(jq -rc '.sites[]' "$CONFIG_PATH")
+  fi
+}
+
+ensure_dirs() {
+  run_root mkdir -p \
+    "$APPS_ROOT" \
+    "$GENERATED_DIR" \
+    "$PROXY_DIR" \
+    "$DATA_DIR/caddy/data" \
+    "$DATA_DIR/caddy/config"
+}
+
+ensure_network() {
+  if ! run_root docker network inspect "$PUBLIC_NETWORK" >/dev/null 2>&1; then
+    log "Creating Docker network: $PUBLIC_NETWORK"
+    run_root docker network create "$PUBLIC_NETWORK" >/dev/null
+  fi
+}
+
+write_proxy_compose() {
+  local output_file="${PROXY_DIR}/docker-compose.yml"
+
+  run_root tee "$output_file" >/dev/null <<EOF_PROXY
+services:
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: stardock-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - TZ=${TIMEZONE}
+    volumes:
+      - "${GENERATED_DIR}/Caddyfile:/etc/caddy/Caddyfile:ro"
+      - "${DATA_DIR}/caddy/data:/data"
+      - "${DATA_DIR}/caddy/config:/config"
+    networks:
+      - "${PUBLIC_NETWORK}"
+
+networks:
+  "${PUBLIC_NETWORK}":
+    external: true
+EOF_PROXY
+}
+
+generate_caddyfile() {
+  local tmp_file
+  local output_file="${GENERATED_DIR}/Caddyfile"
+
+  tmp_file="$(mktemp)"
+
+  {
+    echo "{" 
+    if [[ -n "$ACME_EMAIL" ]]; then
+      echo "    email ${ACME_EMAIL}"
+    fi
+    echo "}"
+    echo
+  } >"$tmp_file"
+
+  local site_json=""
+  local enabled=""
+  local site_id=""
+  local app_port=""
+  local domains_csv=""
+
+  for site_json in "${SITE_ROWS[@]}"; do
+    enabled="$(jq -r '.enabled // true' <<<"$site_json")"
+    [[ "$enabled" == "true" ]] || continue
+
+    site_id="$(jq -r '.id' <<<"$site_json")"
+    app_port="$(jq -r '.app_port' <<<"$site_json")"
+    domains_csv="$(jq -r '.domains | join(", ")' <<<"$site_json")"
+
+    cat >>"$tmp_file" <<EOF_SITE
+${domains_csv} {
+    encode gzip zstd
+    reverse_proxy ${site_id}:${app_port}
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+}
+
+EOF_SITE
+  done
+
+  run_root install -m 0644 "$tmp_file" "$output_file"
+  rm -f "$tmp_file"
+}
+
+deploy_site() {
+  local site_json="$1"
+
+  local enabled=""
+  local site_id=""
+  local repo_url=""
+  local branch=""
+  local compose_dir=""
+  local app_service=""
+  local env_file=""
+
+  enabled="$(jq -r '.enabled // true' <<<"$site_json")"
+  site_id="$(jq -r '.id' <<<"$site_json")"
+
+  if [[ "$enabled" != "true" ]]; then
+    log "Skipping disabled site: $site_id"
+    return
+  fi
+
+  repo_url="$(jq -r '.repo' <<<"$site_json")"
+  branch="$(jq -r '.branch // "main"' <<<"$site_json")"
+  compose_dir="$(jq -r '.compose_dir // "."' <<<"$site_json")"
+  app_service="$(jq -r '.app_service' <<<"$site_json")"
+  env_file="$(jq -r '.env_file // ""' <<<"$site_json")"
+
+  local site_root="${APPS_ROOT}/${site_id}"
+  local repo_dir="${site_root}/repo"
+  local override_file="${site_root}/stardock.override.yml"
+
+  run_root mkdir -p "$site_root"
+
+  if [[ ! -d "${repo_dir}/.git" ]]; then
+    log "Cloning repository for ${site_id}"
+    run_root git clone --branch "$branch" --single-branch "$repo_url" "$repo_dir"
+  else
+    log "Updating repository for ${site_id}"
+    run_root git -C "$repo_dir" fetch --all --prune
+
+    if run_root git -C "$repo_dir" show-ref --verify --quiet "refs/heads/${branch}"; then
+      run_root git -C "$repo_dir" checkout "$branch"
+    else
+      run_root git -C "$repo_dir" checkout -B "$branch" "origin/${branch}"
+    fi
+
+    run_root git -C "$repo_dir" pull --ff-only origin "$branch"
+  fi
+
+  run_root tee "$override_file" >/dev/null <<EOF_OVERRIDE
+services:
+  ${app_service}:
+    networks:
+      ${PUBLIC_NETWORK}:
+        aliases:
+          - ${site_id}
+
+networks:
+  ${PUBLIC_NETWORK}:
+    external: true
+EOF_OVERRIDE
+
+  local compose_files=()
+  while IFS= read -r line; do
+    compose_files+=("$line")
+  done < <(jq -r '.compose_files[]?' <<<"$site_json")
+  if [[ ${#compose_files[@]} -eq 0 ]]; then
+    compose_files=("docker-compose.yml")
+  fi
+
+  local compose_cmd=(docker compose --project-name "sd-${site_id}")
+  local compose_file_path=""
+  local compose_file=""
+
+  for compose_file in "${compose_files[@]}"; do
+    compose_file_path="${repo_dir}/${compose_dir}/${compose_file}"
+    [[ -f "$compose_file_path" ]] || die "Compose file not found for ${site_id}: ${compose_file_path}"
+    compose_cmd+=(-f "$compose_file_path")
+  done
+
+  compose_cmd+=(-f "$override_file")
+
+  if [[ -n "$env_file" ]]; then
+    [[ -f "$env_file" ]] || die "env_file not found for ${site_id}: ${env_file}"
+    compose_cmd+=(--env-file "$env_file")
+  fi
+
+  compose_cmd+=(up -d --remove-orphans)
+
+  log "Applying compose stack for ${site_id}"
+  run_root "${compose_cmd[@]}"
+}
+
+start_or_reload_proxy() {
+  run_root docker compose -f "${PROXY_DIR}/docker-compose.yml" up -d
+
+  if run_root docker ps --format '{{.Names}}' | grep -qx 'stardock-caddy'; then
+    if ! run_root docker exec stardock-caddy caddy reload --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
+      log "Caddy reload returned a non-zero status; restarting proxy container"
+      run_root docker compose -f "${PROXY_DIR}/docker-compose.yml" restart caddy
+    fi
+  fi
+}
+
+bootstrap_vps() {
+  need_cmd apt-get
+
+  log "Installing base packages, Docker, and security services"
+  run_root apt-get update -y
+  run_root apt-get install -y \
+    ca-certificates \
+    curl \
+    gnupg \
+    lsb-release \
+    git \
+    jq \
+    ufw \
+    fail2ban \
+    unattended-upgrades \
+    docker.io \
+    docker-compose-plugin
+
+  run_root systemctl enable --now docker
+  run_root systemctl enable --now fail2ban
+  run_root systemctl enable --now unattended-upgrades
+
+  log "Applying firewall baseline (SSH, HTTP, HTTPS)"
+  run_root ufw allow OpenSSH
+  run_root ufw allow 80/tcp
+  run_root ufw allow 443/tcp
+  run_root ufw --force enable
+
+  local target_user="${SUDO_USER:-$USER}"
+  if id -nG "$target_user" | grep -qw docker; then
+    :
+  else
+    run_root usermod -aG docker "$target_user" || true
+    log "Added ${target_user} to docker group (new login required for group to take effect)"
+  fi
+}
+
+check_command() {
+  load_sites ""
+
+  echo "Config: ${CONFIG_PATH}"
+  echo "Root dir: ${ROOT_DIR}"
+  echo "Public network: ${PUBLIC_NETWORK}"
+  echo "Sites: ${#SITE_ROWS[@]}"
+
+  local site_json=""
+  local site_id=""
+  local domains_csv=""
+  local app_service=""
+  local app_port=""
+
+  for site_json in "${SITE_ROWS[@]}"; do
+    site_id="$(jq -r '.id' <<<"$site_json")"
+    domains_csv="$(jq -r '.domains | join(", ")' <<<"$site_json")"
+    app_service="$(jq -r '.app_service' <<<"$site_json")"
+    app_port="$(jq -r '.app_port' <<<"$site_json")"
+
+    echo "- ${site_id}: ${domains_csv} -> ${app_service}:${app_port}"
+  done
+}
+
+status_command() {
+  load_sites ""
+
+  echo "Proxy:"
+  run_root docker ps --filter name=stardock-caddy --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' || true
+  echo
+
+  echo "Site containers:"
+  local site_json=""
+  local site_id=""
+
+  for site_json in "${SITE_ROWS[@]}"; do
+    site_id="$(jq -r '.id' <<<"$site_json")"
+    echo "[${site_id}]"
+    run_root docker ps --filter "label=com.docker.compose.project=sd-${site_id}" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' || true
+    echo
+  done
+}
+
+main() {
+  local cmd=""
+  local site_filter=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -c|--config)
+        [[ $# -ge 2 ]] || die "Missing value for $1"
+        CONFIG_PATH="$2"
+        shift 2
+        ;;
+      bootstrap|apply|status|check)
+        cmd="$1"
+        shift
+        break
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "Unknown argument: $1"
+        ;;
+    esac
+  done
+
+  [[ -n "$cmd" ]] || {
+    usage
+    exit 1
+  }
+
+  case "$cmd" in
+    bootstrap)
+      [[ $# -eq 0 ]] || die "bootstrap does not accept extra arguments"
+      load_config
+      bootstrap_vps
+      ensure_dirs
+      ensure_network
+      load_sites ""
+      generate_caddyfile
+      write_proxy_compose
+      start_or_reload_proxy
+      log "Bootstrap complete"
+      ;;
+    apply)
+      [[ $# -le 1 ]] || die "apply accepts at most one optional argument: [site-id]"
+      site_filter="${1:-}"
+
+      load_config
+      load_sites "$site_filter"
+      ensure_dirs
+      ensure_network
+
+      local site_json=""
+      for site_json in "${SITE_ROWS[@]}"; do
+        deploy_site "$site_json"
+      done
+
+      # Always regenerate proxy routes from the full config so single-site deploys
+      # do not remove existing domains from Caddy.
+      load_sites ""
+      generate_caddyfile
+      write_proxy_compose
+      start_or_reload_proxy
+      log "Apply complete"
+      ;;
+    status)
+      [[ $# -eq 0 ]] || die "status does not accept extra arguments"
+      load_config
+      status_command
+      ;;
+    check)
+      [[ $# -eq 0 ]] || die "check does not accept extra arguments"
+      load_config
+      check_command
+      ;;
+    *)
+      die "Unsupported command: $cmd"
+      ;;
+  esac
+}
+
+main "$@"
